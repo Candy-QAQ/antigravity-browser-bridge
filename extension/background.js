@@ -20,9 +20,11 @@ let lastTabSyncSig = '';
 const attachedTabs = new Set();
 const tabDomains = new Map(); // tabId -> Set<string>
 const tabLogs = new Map(); // tabId -> { console: [], network: [], reqMap: Map }
+const tabIdleTimers = new Map(); // tabId -> number
 const lastCursorPosByTab = new Map(); // tabId -> { x: number, y: number }
 const recentCreatedTabs = []; // { ts: number, tab: chrome.tabs.Tab }
 const chunkAssembler = new Map();
+const AUTO_DETACH_IDLE_MS = 12000;
 
 // ---------------- Browser & Storage Helpers ----------------
 
@@ -313,6 +315,29 @@ function pushBounded(arr, item, max = 200) {
   }
 }
 
+function clearTabIdleTimer(tabId) {
+  const timer = tabIdleTimers.get(tabId);
+  if (timer) {
+    clearTimeout(timer);
+    tabIdleTimers.delete(tabId);
+  }
+}
+
+function touchDebuggerIdle(tabId) {
+  clearTabIdleTimer(tabId);
+  if (!attachedTabs.has(tabId)) return;
+  // Do not auto-detach while console/network event capture domains are explicitly enabled
+  const domains = tabDomains.get(tabId);
+  if (domains && domains.size > 0) return;
+  const timer = setTimeout(() => {
+    tabIdleTimers.delete(tabId);
+    if (attachedTabs.has(tabId)) {
+      detachTab(tabId, { gracefulCursor: true }).catch(() => {});
+    }
+  }, AUTO_DETACH_IDLE_MS);
+  tabIdleTimers.set(tabId, timer);
+}
+
 async function ensureDebugger(tabId, domains = []) {
   if (!attachedTabs.has(tabId)) {
     const tab = await chrome.tabs.get(tabId);
@@ -340,9 +365,11 @@ async function ensureDebugger(tabId, domains = []) {
       );
     }
   }
+  touchDebuggerIdle(tabId);
 }
 
 function sendCdp(tabId, method, params = {}) {
+  touchDebuggerIdle(tabId);
   return chrome.debugger.sendCommand({ tabId }, method, params);
 }
 
@@ -412,6 +439,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 
 chrome.debugger.onDetach.addListener((source) => {
   if (source.tabId) {
+    clearTabIdleTimer(source.tabId);
     tabDomains.delete(source.tabId);
     if (attachedTabs.delete(source.tabId)) {
       sendStatusUpdate();
@@ -420,6 +448,7 @@ chrome.debugger.onDetach.addListener((source) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  clearTabIdleTimer(tabId);
   attachedTabs.delete(tabId);
   tabDomains.delete(tabId);
   tabLogs.delete(tabId);
@@ -856,14 +885,14 @@ function pageOperation(op, payload = {}) {
         .edge-glow {
           position: fixed; inset: 0; pointer-events: none; opacity: 0;
           box-shadow: inset 0 0 26px rgba(51,156,255,0.34), inset 0 0 8px rgba(139,92,246,0.28);
-          transition: opacity 280ms ease;
+          transition: opacity 150ms ease;
         }
         .edge-glow.visible { opacity: 1; }
         .edge-glow.visible.standby { opacity: 0.32; }
         .cursor-wrap {
           position: fixed; left: 0; top: 0; pointer-events: none; opacity: 0;
           will-change: transform, opacity;
-          transition: opacity 140ms ease;
+          transition: opacity 110ms ease;
         }
         .cursor-wrap.visible { opacity: 1; }
         .pointer-rotator {
@@ -874,9 +903,9 @@ function pageOperation(op, payload = {}) {
           width: 28px; height: 28px; display: block;
           filter: drop-shadow(0 0 6px rgba(51, 156, 255, 0.9)) drop-shadow(0 0 15px rgba(51, 156, 255, 0.48));
           transform-origin: 4px 4px;
-          transition: transform 80ms ease;
+          transition: transform 45ms ease;
         }
-        .cursor-wrap.clicking .pointer-svg { transform: scale(0.82); }
+        .cursor-wrap.clicking .pointer-svg { transform: scale(0.8); }
         .pill {
           position: absolute; left: 22px; top: 18px;
           padding: 4px 10px; border-radius: 999px;
@@ -888,7 +917,7 @@ function pageOperation(op, payload = {}) {
           white-space: nowrap; max-width: 230px; overflow: hidden; text-overflow: ellipsis;
           box-shadow: 0 4px 14px rgba(15, 23, 42, 0.32);
           transform-origin: left center;
-          transition: opacity 240ms ease, transform 240ms ease, border-color 240ms ease;
+          transition: opacity 160ms ease, transform 160ms ease, border-color 160ms ease;
         }
         .cursor-wrap.standby .pill {
           opacity: 0.72;
@@ -903,7 +932,7 @@ function pageOperation(op, payload = {}) {
           background: radial-gradient(circle, rgba(51,156,255,0.38) 0%, rgba(139,92,246,0.18) 65%, transparent 100%);
         }
         .ripple.animate {
-          animation: agRipple 360ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+          animation: agRipple 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
         }
         @keyframes agRipple {
           0% { transform: scale(0.32); opacity: 0.95; }
@@ -991,6 +1020,7 @@ function pageOperation(op, payload = {}) {
     let curAngle = 0;
     let rafId = null;
     let standbyTimer = null;
+    let fadeTimer = null;
     let activeVisible = false;
 
     const renderTransform = (x, y, angleDeg = 0, stretchX = 1, stretchY = 1) => {
@@ -1007,20 +1037,21 @@ function pageOperation(op, payload = {}) {
       pillEl.textContent = 'Gemini · 待命中';
     };
 
-    const scheduleStandby = (delayMs = 1500) => {
+    const scheduleStandby = (delayMs = 1000) => {
       if (standbyTimer) clearTimeout(standbyTimer);
       standbyTimer = setTimeout(enterStandby, delayMs);
     };
 
     // Cubic bezier flight with natural arc, tangent rotation, and velocity stretch
-    function animateCurvedFlight(targetX, targetY, durationMs, onDone) {
+    function animateCurvedFlight(targetX, targetY, maxDurationMs, onDone) {
       if (rafId) cancelAnimationFrame(rafId);
       const startX = curX;
       const startY = curY;
       const dx = targetX - startX;
       const dy = targetY - startY;
       const dist = Math.hypot(dx, dy);
-      if (dist < 2 || durationMs <= 16) {
+      const durationMs = Math.min(maxDurationMs, Math.max(18, Math.round(dist * 0.08)));
+      if (dist < 12 || durationMs <= 16) {
         curX = targetX;
         curY = targetY;
         renderTransform(curX, curY, 0, 1, 1);
@@ -1078,7 +1109,7 @@ function pageOperation(op, payload = {}) {
 
     const fireClickEffect = (tx, ty) => {
       cursorEl.classList.add('clicking');
-      setTimeout(() => cursorEl.classList.remove('clicking'), 125);
+      setTimeout(() => cursorEl.classList.remove('clicking'), 75);
       rippleEl.style.left = `${tx}px`;
       rippleEl.style.top = `${ty}px`;
       rippleEl.classList.remove('animate');
@@ -1089,6 +1120,10 @@ function pageOperation(op, payload = {}) {
     const api = {
       update(opts = {}) {
         attachHost();
+        if (fadeTimer) {
+          clearTimeout(fadeTimer);
+          fadeTimer = null;
+        }
         activeVisible = true;
         setTabFaviconBadge(true);
 
@@ -1125,12 +1160,13 @@ function pageOperation(op, payload = {}) {
             curY = opts.y;
             renderTransform(curX, curY, 0, 1, 1);
           }
-          scheduleStandby(1200);
+          scheduleStandby(1000);
           return { skippedInvisible: true };
         }
 
+        const flightMs = typeof opts.durationMs === 'number' ? opts.durationMs : 45;
         if (opts.type === 'move_and_click' && hasCoords) {
-          animateCurvedFlight(opts.x, opts.y, 72, () => {
+          animateCurvedFlight(opts.x, opts.y, flightMs, () => {
             fireClickEffect(opts.x, opts.y);
           });
         } else if (opts.type === 'click') {
@@ -1141,15 +1177,29 @@ function pageOperation(op, payload = {}) {
           }
           fireClickEffect(curX, curY);
         } else if (hasCoords) {
-          animateCurvedFlight(opts.x, opts.y, 72);
+          animateCurvedFlight(opts.x, opts.y, flightMs);
         }
 
         if (!isStandbyCall) {
-          scheduleStandby(1500);
+          scheduleStandby(1000);
         }
         return { skippedInvisible: false };
       },
-      hide() {
+      hide(opts = {}) {
+        if (opts && opts.graceful) {
+          if (fadeTimer) clearTimeout(fadeTimer);
+          if (standbyTimer) {
+            clearTimeout(standbyTimer);
+            standbyTimer = null;
+          }
+          const delay = Math.max(80, Number(opts.delayMs || 220));
+          fadeTimer = setTimeout(() => api.hide({ graceful: false }), delay);
+          return;
+        }
+        if (fadeTimer) {
+          clearTimeout(fadeTimer);
+          fadeTimer = null;
+        }
         activeVisible = false;
         if (rafId) {
           cancelAnimationFrame(rafId);
@@ -1174,7 +1224,7 @@ function pageOperation(op, payload = {}) {
   }
 
   if (op === 'cursor_hide') {
-    globalThis.__agVirtualCursor?.hide();
+    globalThis.__agVirtualCursor?.hide(payload);
     return { ok: true };
   }
 
@@ -1368,7 +1418,20 @@ function pageOperation(op, payload = {}) {
     const hit = findTarget(payload);
     if (!hit) return { found: false, ...baseFrameMeta() };
     const pos = scrollTargetIntoView(hit);
-    return { found: true, ...pos, ...baseFrameMeta() };
+    let cursorStarted = false;
+    if (payload.animateCursor && window === window.top) {
+      const cursorLabel = pos.label ? `点击「${pos.label.slice(0, 18)}」` : `点击 (${pos.x},${pos.y})`;
+      ensureVirtualCursor().update({
+        type: 'move_and_click',
+        x: pos.x,
+        y: pos.y,
+        initX: payload.initX,
+        initY: payload.initY,
+        label: cursorLabel,
+      });
+      cursorStarted = true;
+    }
+    return { found: true, cursorStarted, ...pos, ...baseFrameMeta() };
   }
 
   if (op === 'fill_prep') {
@@ -1508,12 +1571,28 @@ async function showVirtualCursor(tabId, opts = {}) {
   }
 }
 
-async function hideVirtualCursor(tabId) {
+async function hideVirtualCursor(tabId, opts = {}) {
   try {
-    await runScripting(tabId, pageOperation, ['cursor_hide', {}]);
+    await runScripting(tabId, pageOperation, ['cursor_hide', opts]);
   } catch {
     // ignore
   }
+}
+
+async function detachTab(tabId, { gracefulCursor = false, broadcastStatus = true } = {}) {
+  clearTabIdleTimer(tabId);
+  await hideVirtualCursor(tabId, gracefulCursor ? { graceful: true, delayMs: 220 } : {});
+  tabDomains.delete(tabId);
+  let detached = false;
+  if (attachedTabs.has(tabId)) {
+    await chrome.debugger.detach({ tabId }).catch(() => {});
+    attachedTabs.delete(tabId);
+    detached = true;
+  }
+  if (broadcastStatus && detached) {
+    sendStatusUpdate();
+  }
+  return detached;
 }
 
 async function dispatchAction(action, params) {
@@ -1617,12 +1696,6 @@ async function dispatchAction(action, params) {
     case 'get_page_snapshot': {
       const tab = await resolveTargetTab(params);
       assertNotRestricted(tab);
-      if (!params.silent) {
-        void ensureDebugger(tab.id).catch(() => {});
-        if (virtualCursorEnabled) {
-          void showVirtualCursor(tab.id, { type: 'standby', label: '观察页面中' });
-        }
-      }
       const maxElements = Math.max(10, Number(params.maxElements || 120));
       const maxTextLength = Math.max(500, Number(params.maxTextLength || 6000));
       const topRes = await runScripting(
@@ -1709,6 +1782,9 @@ async function dispatchAction(action, params) {
       if (params.includeContent) {
         out.content = await dispatchAction('read_page_content', { tabId: updated.id }).catch(() => null);
       }
+      if (params.detachWhenDone) {
+        await detachTab(tab.id, { gracefulCursor: true });
+      }
       return out;
     }
 
@@ -1718,15 +1794,20 @@ async function dispatchAction(action, params) {
       let x = params.x;
       let y = params.y;
       let label = '';
+      let cursorStartedInLocate = false;
 
       if (x === undefined || y === undefined) {
         if (!params.ref && !params.selector && !params.text) {
           throw makeError('INVALID_ARGS', '请提供 ref、selector、text 或 x/y 坐标');
         }
+        const prevPos = lastCursorPosByTab.get(tab.id);
         const loc = await runCrossFrameLocateOp(tab.id, 'locate', {
           ref: params.ref || '',
           selector: params.selector || '',
           text: params.text || '',
+          animateCursor: Boolean(virtualCursorEnabled && tab.active),
+          initX: prevPos?.x,
+          initY: prevPos?.y,
         });
         if (!loc?.found) {
           throw makeError(
@@ -1737,31 +1818,41 @@ async function dispatchAction(action, params) {
         x = loc.x;
         y = loc.y;
         label = loc.label || '';
+        if (loc.cursorStarted) {
+          cursorStartedInLocate = true;
+          lastCursorPosByTab.set(tab.id, { x, y });
+        }
       }
 
       const clickStartedAt = Date.now();
       const beforeUrl = tab.url || '';
       const cursorLabel = label ? `点击「${label.slice(0, 18)}」` : `点击 (${x},${y})`;
 
-      // Parallelize virtual cursor glide & chrome.debugger attach (20ms fast sync when visible, 0ms when already attached)
+      // Parallelize virtual cursor (if not already started in locate) & chrome.debugger attach with zero artificial sleep
       await Promise.all([
         ensureDebugger(tab.id),
-        virtualCursorEnabled && tab.active
-          ? showVirtualCursor(tab.id, { type: 'move_and_click', x, y, label: cursorLabel }).then((res) =>
-              res?.skippedInvisible ? undefined : sleep(20)
-            )
+        !cursorStartedInLocate && virtualCursorEnabled && tab.active
+          ? showVirtualCursor(tab.id, { type: 'move_and_click', x, y, label: cursorLabel })
           : Promise.resolve(),
       ]);
 
       const button = params.button || 'left';
       const clickCount = params.doubleClick ? 2 : 1;
-      await sendCdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-      for (let c = 1; c <= clickCount; c++) {
-        await sendCdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: c });
-        await sendCdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: c });
+      if (clickCount === 1) {
+        await Promise.all([
+          sendCdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }),
+          sendCdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: 1 }),
+          sendCdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: 1 }),
+        ]);
+      } else {
+        await sendCdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+        for (let c = 1; c <= clickCount; c++) {
+          await sendCdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: c });
+          await sendCdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: c });
+        }
       }
 
-      const waitAfterMs = Math.min(5000, Math.max(0, Number(params.waitAfterMs ?? 35)));
+      const waitAfterMs = Math.min(5000, Math.max(0, Number(params.waitAfterMs ?? 15)));
       if (waitAfterMs > 0) await sleep(waitAfterMs);
 
       const createdEntry =
@@ -1776,7 +1867,6 @@ async function dispatchAction(action, params) {
         newTab = await chrome.tabs.get(createdEntry.tab.id).catch(() => createdEntry.tab);
         if (newTab?.id) {
           lastCursorPosByTab.set(newTab.id, { x, y });
-          void ensureDebugger(newTab.id).catch(() => {});
         }
       }
       const updatedTab = await chrome.tabs.get(tab.id).catch(() => tab);
@@ -1806,6 +1896,9 @@ async function dispatchAction(action, params) {
       }
       if (params.includeContent) {
         out.content = await dispatchAction('read_page_content', { tabId: resultTabId }).catch(() => null);
+      }
+      if (params.detachWhenDone) {
+        await detachTab(tab.id, { gracefulCursor: true });
       }
       return out;
     }
@@ -1842,13 +1935,16 @@ async function dispatchAction(action, params) {
         await Promise.all([
           ensureDebugger(tab.id),
           virtualCursorEnabled && typeof prep.x === 'number'
-            ? showVirtualCursor(tab.id, { type: 'move', x: prep.x, y: prep.y, label: '输入文本' }).then(() => sleep(15))
+            ? showVirtualCursor(tab.id, { type: 'move', x: prep.x, y: prep.y, label: '输入文本' })
             : Promise.resolve(),
         ]);
         await sendCdp(tab.id, 'Input.insertText', { text: String(params.value) });
         if (params.pressEnter) {
           await dispatchKeyCombo(tab.id, 'Enter');
         }
+      }
+      if (params.detachWhenDone) {
+        await detachTab(tab.id, { gracefulCursor: true });
       }
       return {
         tabId: tab.id,
@@ -1868,13 +1964,15 @@ async function dispatchAction(action, params) {
           : Promise.resolve(),
       ]);
       await dispatchKeyCombo(tab.id, params.key);
+      if (params.detachWhenDone) {
+        await detachTab(tab.id, { gracefulCursor: true });
+      }
       return { tabId: tab.id, key: params.key, pressed: true };
     }
 
     case 'scroll_page': {
       const tab = await resolveTargetTab(params);
       assertNotRestricted(tab);
-      void ensureDebugger(tab.id).catch(() => {});
       if (virtualCursorEnabled) {
         void showVirtualCursor(tab.id, { type: 'move', label: '滚动页面' });
       }
@@ -1894,7 +1992,6 @@ async function dispatchAction(action, params) {
     case 'wait_for': {
       const tab = await resolveTargetTab(params);
       assertNotRestricted(tab);
-      void ensureDebugger(tab.id).catch(() => {});
       if (!params.selector && !params.text) {
         throw makeError('INVALID_ARGS', 'wait_for 需要提供 selector 或 text');
       }
@@ -1931,8 +2028,13 @@ async function dispatchAction(action, params) {
         throw makeError('INVALID_ARGS', 'steps 必须是包含 1～20 个步骤的数组');
       }
       const stopOnError = params.stopOnError !== false;
-      // Keep debugger attached and virtual cursor visible by default for instant follow-up actions
-      const forceDetach = Boolean(params.forceDetach);
+      // Default to exiting debugging state after completing user-requested batch steps
+      const detachWhenDone =
+        params.detachWhenDone !== undefined
+          ? Boolean(params.detachWhenDone)
+          : params.forceDetach !== undefined
+            ? Boolean(params.forceDetach)
+            : true;
 
       const initialTab = await resolveTargetTab(params);
       let activeTabId = initialTab.id;
@@ -1955,7 +2057,7 @@ async function dispatchAction(action, params) {
             } else if (act === 'wait_for') {
               stepRes = await dispatchAction('wait_for', { ...step, tabId: stepTabId });
             } else if (act === 'click') {
-              stepRes = await dispatchAction('click_element', { ...step, tabId: stepTabId });
+              stepRes = await dispatchAction('click_element', { ...step, tabId: stepTabId, detachWhenDone: false });
               if (step.switchToNewTab === true && stepRes.openedNewTab?.tabId) {
                 activeTabId = stepRes.openedNewTab.tabId;
                 touchedTabs.add(activeTabId);
@@ -1963,14 +2065,14 @@ async function dispatchAction(action, params) {
                 await waitForTabLoad(activeTabId, 6000);
               }
             } else if (act === 'fill') {
-              stepRes = await dispatchAction('fill_element', { ...step, tabId: stepTabId });
+              stepRes = await dispatchAction('fill_element', { ...step, tabId: stepTabId, detachWhenDone: false });
             } else if (act === 'press_key') {
-              stepRes = await dispatchAction('press_key', { ...step, tabId: stepTabId });
+              stepRes = await dispatchAction('press_key', { ...step, tabId: stepTabId, detachWhenDone: false });
             } else if (act === 'scroll') {
               stepRes = await dispatchAction('scroll_page', { ...step, tabId: stepTabId });
             } else if (act === 'navigate') {
               const navAct = step.navAction || (step.url ? 'goto' : 'reload');
-              stepRes = await dispatchAction('navigate_tab', { ...step, action: navAct, tabId: stepTabId });
+              stepRes = await dispatchAction('navigate_tab', { ...step, action: navAct, tabId: stepTabId, detachWhenDone: false });
             } else if (act === 'snapshot') {
               stepRes = await dispatchAction('get_page_snapshot', { ...step, tabId: stepTabId });
             } else {
@@ -1990,14 +2092,9 @@ async function dispatchAction(action, params) {
           }
         }
       } finally {
-        if (forceDetach) {
+        if (detachWhenDone) {
           for (const id of touchedTabs) {
-            await hideVirtualCursor(id);
-            tabDomains.delete(id);
-            if (attachedTabs.has(id)) {
-              await chrome.debugger.detach({ tabId: id }).catch(() => {});
-              attachedTabs.delete(id);
-            }
+            await detachTab(id, { gracefulCursor: true, broadcastStatus: false });
           }
           sendStatusUpdate();
         }
@@ -2067,6 +2164,9 @@ async function dispatchAction(action, params) {
         }
       }
       const res = await sendCdp(tab.id, 'Page.captureScreenshot', shotParams);
+      if (params.detachWhenDone) {
+        await detachTab(tab.id, { gracefulCursor: true });
+      }
       return {
         tabId: tab.id,
         title: tab.title,
@@ -2086,6 +2186,9 @@ async function dispatchAction(action, params) {
         awaitPromise: params.awaitPromise !== false,
         returnByValue: true,
       });
+      if (params.detachWhenDone) {
+        await detachTab(tab.id, { gracefulCursor: true });
+      }
       if (res.exceptionDetails) {
         const msg = res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Script exception';
         throw makeError('SCRIPT_ERROR', msg);
@@ -2129,20 +2232,14 @@ async function dispatchAction(action, params) {
       const detachedTabIds = [];
       if (params.tabId !== undefined && params.tabId !== null) {
         const id = Number(params.tabId);
-        await hideVirtualCursor(id);
-        tabDomains.delete(id);
-        if (attachedTabs.has(id)) {
-          await chrome.debugger.detach({ tabId: id }).catch(() => {});
-          attachedTabs.delete(id);
+        if (await detachTab(id, { gracefulCursor: false, broadcastStatus: false })) {
           detachedTabIds.push(id);
         }
       } else {
         for (const id of Array.from(attachedTabs)) {
-          await hideVirtualCursor(id);
-          tabDomains.delete(id);
-          await chrome.debugger.detach({ tabId: id }).catch(() => {});
-          attachedTabs.delete(id);
-          detachedTabIds.push(id);
+          if (await detachTab(id, { gracefulCursor: false, broadcastStatus: false })) {
+            detachedTabIds.push(id);
+          }
         }
       }
       sendStatusUpdate();

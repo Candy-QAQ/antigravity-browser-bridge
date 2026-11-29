@@ -198,7 +198,8 @@ function buildTabSkillMarkdown(skillName, tab) {
     '',
     `用户已通过 \`/\` 菜单直接选定了此标签页。请立即调用 \`browser-bridge\` MCP 工具读取或操作此标签页（参数：\`tabId: ${tab.tabId}\`, \`browserId: ${JSON.stringify(tab.browserId)}\`）：`,
     '- 默认优先调用 `read_page_content`（纯只读、不弹出调试横幅）读取网页内容，并结合用户的具体问题总结或回答。',
-    '- 如用户要求截图、页面交互或调试报错/网络请求，则调用对应的 `take_screenshot`、`get_page_snapshot`、`click_element`、`fill_element`、`get_console_logs` 或 `get_network_requests`。',
+    '- 如用户要求截图、页面交互或调试报错/网络请求，则调用对应的 `take_screenshot`、`get_page_snapshot`、`click_element`、`fill_element`、`run_steps`、`get_console_logs` 或 `get_network_requests`。',
+    '- 完成用户指定的交互/调试任务后，务必退出调试状态（`run_steps` 默认退出；单步最终操作请传 `detachWhenDone: true` 或最后调用 `detach_debugger`）。',
     '- 若该标签页已关闭，再调用 `list_tabs` 查看最新标签页列表并告知用户。',
     '',
   ].join('\n');

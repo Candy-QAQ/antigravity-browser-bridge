@@ -19,7 +19,7 @@ const __dirname = path.dirname(__filename);
 const brokerScriptPath = path.join(__dirname, 'broker.mjs');
 const log = createLogger(path.join(__dirname, 'mcp-server.log'));
 
-const SERVER_INFO = { name: 'browser-bridge', version: '1.0.0' };
+const SERVER_INFO = { name: 'browser-bridge', version: '1.0.1' };
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 
 // ---------------- Broker Pipe Client ----------------
@@ -327,6 +327,7 @@ const TOOLS = [
         url: { type: 'string', description: '当 action 为 goto 时的目标 URL。' },
         includeSnapshot: { type: 'boolean', description: '导航后是否直接附带最新页面元素快照，默认 false。' },
         includeContent: { type: 'boolean', description: '导航后是否直接附带页面正文内容，默认 false。' },
+        detachWhenDone: { type: 'boolean', description: '导航完成后是否退出调试状态并隐藏虚拟鼠标，默认 false。' },
       },
       additionalProperties: false,
     },
@@ -334,7 +335,7 @@ const TOOLS = [
   },
   {
     name: 'click_element',
-    description: '点击页面上的元素（支持 ref、selector、可见文本 text 或坐标 x/y，自动穿透 Shadow DOM、同源及跨域子域名 iframe）。带 Gemini 虚拟鼠标并行动画，点击后自动检测新开标签页，可选直接附带点击后的页面快照或正文以省去下一轮查询。',
+    description: '极速点击页面上的元素（支持 ref、selector、可见文本 text 或坐标 x/y，自动穿透 Shadow DOM、同源及跨域子域名 iframe）。带并行零阻塞虚拟鼠标动画，点击后自动检测新开标签页，支持 detachWhenDone: true 在任务最后一步点击后立即退出调试状态。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -347,9 +348,10 @@ const TOOLS = [
         y: { type: 'number', description: '视口 Y 坐标。' },
         button: { type: 'string', enum: ['left', 'right', 'middle'], description: '鼠标按键，默认 left。' },
         doubleClick: { type: 'boolean', description: '是否双击，默认 false。' },
-        waitAfterMs: { type: 'integer', description: '点击后等待检测新标签页或跳转的时间（毫秒），默认 100。' },
+        waitAfterMs: { type: 'integer', description: '点击后等待检测新标签页或跳转的时间（毫秒），默认 15。' },
         includeSnapshot: { type: 'boolean', description: '点击后是否直接附带最新页面元素快照，默认 false。' },
         includeContent: { type: 'boolean', description: '点击后是否直接附带页面正文内容，默认 false。' },
+        detachWhenDone: { type: 'boolean', description: '点击完成后是否立即退出调试状态并渐隐虚拟鼠标（最后一步操作建议传 true），默认 false。' },
       },
       additionalProperties: false,
     },
@@ -369,6 +371,7 @@ const TOOLS = [
         value: { type: 'string', description: '要输入的文本内容。' },
         clear: { type: 'boolean', description: '输入前是否清空原有内容，默认 true。' },
         pressEnter: { type: 'boolean', description: '输入后是否发送 Enter 键，默认 false。' },
+        detachWhenDone: { type: 'boolean', description: '输入完成后是否立即退出调试状态并渐隐虚拟鼠标，默认 false。' },
       },
       required: ['value'],
       additionalProperties: false,
@@ -384,6 +387,7 @@ const TOOLS = [
         tabId: { type: 'integer', description: '可选，目标标签页 ID。' },
         browserId: { type: 'string', description: '可选，所属 browserId。' },
         key: { type: 'string', description: '按键名或组合键，如 "Enter"、"Escape"、"Control+a"。' },
+        detachWhenDone: { type: 'boolean', description: '按键完成后是否立即退出调试状态并渐隐虚拟鼠标，默认 false。' },
       },
       required: ['key'],
       additionalProperties: false,
@@ -417,6 +421,7 @@ const TOOLS = [
         fullPage: { type: 'boolean', description: '是否截取整个可滚动页面，默认 false。' },
         format: { type: 'string', enum: ['jpeg', 'png'], description: '图片格式，默认 jpeg。' },
         quality: { type: 'integer', description: 'JPEG 质量 (1-100)，默认 80。' },
+        detachWhenDone: { type: 'boolean', description: '截图完成后是否立即退出调试状态，默认 false。' },
       },
       additionalProperties: false,
     },
@@ -432,6 +437,7 @@ const TOOLS = [
         browserId: { type: 'string', description: '可选，所属 browserId。' },
         expression: { type: 'string', description: '要执行的 JavaScript 代码或表达式。' },
         awaitPromise: { type: 'boolean', description: '如果返回 Promise 是否等待其解析，默认 true。' },
+        detachWhenDone: { type: 'boolean', description: '脚本执行完成后是否立即退出调试状态，默认 false。' },
       },
       required: ['expression'],
       additionalProperties: false,
@@ -500,14 +506,14 @@ const TOOLS = [
   },
   {
     name: 'run_steps',
-    description: '在浏览器端一次连续执行多个交互步骤（click / fill / press_key / scroll / wait / wait_for / navigate / snapshot），大幅减少大模型往返次数，速度提升 3~5 倍。支持 click 步骤设置 switchToNewTab: true 自动追踪新开标签页，支持 detachWhenDone: true 完成后自动清理调试条。',
+    description: '在浏览器端一次连续执行多个交互步骤（click / fill / press_key / scroll / wait / wait_for / navigate / snapshot），大幅减少大模型往返次数，速度提升 3~5 倍。支持 click 步骤设置 switchToNewTab: true 自动追踪新开标签页；默认在整批步骤完成后自动退出调试状态并隐藏虚拟鼠标（detachWhenDone 默认 true）。',
     inputSchema: {
       type: 'object',
       properties: {
         tabId: { type: 'integer', description: '可选，起始目标标签页 ID。' },
         browserId: { type: 'string', description: '可选，所属 browserId。' },
         stopOnError: { type: 'boolean', description: '某一步失败时是否立即中止，默认 true。' },
-        detachWhenDone: { type: 'boolean', description: '整批步骤完成后是否自动分离本次涉及标签页的调试器并隐藏虚拟鼠标，默认 false。' },
+        detachWhenDone: { type: 'boolean', description: '整批步骤完成后是否自动分离本次涉及标签页的调试器并隐藏虚拟鼠标，默认 true。' },
         includeSnapshot: { type: 'boolean', description: '全部步骤完成后是否直接附带最终页面的元素快照，默认 false。' },
         includeContent: { type: 'boolean', description: '全部步骤完成后是否直接附带最终页面的正文内容，默认 false。' },
         steps: {
